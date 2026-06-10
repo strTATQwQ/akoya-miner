@@ -3,6 +3,7 @@
 #include "../../capi/pearl_gemm_capi.h"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
 #include <algorithm>
@@ -35,6 +36,8 @@ static_assert(kSubgroupSize == 16 || kSubgroupSize == 32,
               "AKOYA_INTEL_XMX_SG must be 16 or 32");
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
 
 struct SeedBytes {
   uint8_t v[32];
@@ -44,6 +47,9 @@ struct IntelWorkspace {
   PearlCapiWorkspaceParams params{};
   bool installed = false;
   uint8_t* d_header = nullptr;
+  uint32_t* d_B_vnni = nullptr;
+  int B_vnni_n = 0;
+  int B_vnni_k = 0;
 };
 
 sycl::queue& qref(void* stream) { return *akoya::intel::as_queue(stream); }
@@ -68,6 +74,30 @@ bool take_profile_slot() {
       return true;
   }
   return false;
+}
+
+bool skip_target_check() {
+  static bool skip = [] {
+    const char* env = std::getenv("AKOYA_INTEL_SKIP_TARGET_CHECK");
+    return env && *env && std::strcmp(env, "0") != 0;
+  }();
+  return skip;
+}
+
+bool skip_transcript_mix() {
+  static bool skip = [] {
+    const char* env = std::getenv("AKOYA_INTEL_SKIP_TRANSCRIPT_MIX");
+    return env && *env && std::strcmp(env, "0") != 0;
+  }();
+  return skip;
+}
+
+bool use_esimd_n16() {
+  static bool enabled = [] {
+    const char* env = std::getenv("AKOYA_INTEL_ESIMD_N16");
+    return env && *env && std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
 }
 
 uint64_t splitmix64(uint64_t z) {
@@ -362,6 +392,43 @@ void noise_b_submit(sycl::queue& q, const PearlCapiNoiseBParams* p) {
   });
 }
 
+void pack_b_vnni_submit(sycl::queue& q, IntelWorkspace* w, const int8_t* B,
+                        int n, int k) {
+  if (!w || !w->d_B_vnni || !B || (n % kProofTile) != 0 ||
+      (k % kXmxK) != 0) {
+    return;
+  }
+  const int n_tiles = n / kProofTile;
+  const int k_blocks = k / kXmxK;
+  auto* out = w->d_B_vnni;
+  q.parallel_for(
+      sycl::range<1>(static_cast<size_t>(n_tiles) * k_blocks * 128),
+      [=](sycl::id<1> id) {
+        size_t idx = id[0];
+        int word = static_cast<int>(idx % 128);
+        int nn = word & 15;
+        int kk4 = word >> 4;
+        int kb = static_cast<int>((idx / 128) % k_blocks);
+        int nt = static_cast<int>(idx / (static_cast<size_t>(128) * k_blocks));
+        int nrow = nt * kProofTile + nn;
+        int kcol = kb * kXmxK + kk4 * 4;
+        uint32_t v = 0;
+        v |= static_cast<uint8_t>(B[static_cast<size_t>(nrow) * k + kcol + 0]);
+        v |= static_cast<uint32_t>(
+                 static_cast<uint8_t>(B[static_cast<size_t>(nrow) * k + kcol + 1]))
+             << 8;
+        v |= static_cast<uint32_t>(
+                 static_cast<uint8_t>(B[static_cast<size_t>(nrow) * k + kcol + 2]))
+             << 16;
+        v |= static_cast<uint32_t>(
+                 static_cast<uint8_t>(B[static_cast<size_t>(nrow) * k + kcol + 3]))
+             << 24;
+        out[idx] = v;
+      });
+  w->B_vnni_n = n;
+  w->B_vnni_k = k;
+}
+
 uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
 
 void write_u32(uint8_t* p, int off, uint32_t v) {
@@ -381,6 +448,8 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
   auto* pow_target = static_cast<const uint32_t*>(p.pow_target);
   auto* sync = static_cast<int*>(p.host_signal_sync);
   auto* hdr = w->d_header;
+  const bool skip_target = skip_target_check();
+  const bool skip_mix = skip_transcript_mix();
 
   q.memset(hdr, 0, kHeaderBytes);
 
@@ -391,6 +460,99 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
     const int num_ctas = cta_m_count * cta_n_count;
     const int groups_per_cta = kCtaN / kProofTile;
     const int num_groups = num_ctas * groups_per_cta;
+
+    if (use_esimd_n16() && skip_mix && w->d_B_vnni) {
+      if (w->B_vnni_n != n || w->B_vnni_k != k) {
+        pack_b_vnni_submit(q, w, B, n, k);
+      }
+      const int k_blocks = k / kXmxK;
+      auto* A_u32 = reinterpret_cast<const uint32_t*>(A);
+      auto* B_vnni = w->d_B_vnni;
+      auto* hdr_i32 = reinterpret_cast<int32_t*>(hdr);
+
+      q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(static_cast<size_t>(num_groups)),
+                       [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+          const int group = static_cast<int>(id[0]);
+          const int cta = group / groups_per_cta;
+          const int n_sub = group - cta * groups_per_cta;
+          const int cta_m = cta / cta_n_count;
+          const int cta_n = cta - cta_m * cta_n_count;
+          const int m0_base = cta_m * kCtaM;
+          const int n_tile = cta_n * groups_per_cta + n_sub;
+
+          esimd::simd<int32_t, 128> acc00(0, 0), acc01(0, 0);
+          esimd::simd<int32_t, 128> acc10(0, 0), acc11(0, 0);
+          esimd::simd<int32_t, 128> acc20(0, 0), acc21(0, 0);
+          esimd::simd<int32_t, 128> acc30(0, 0), acc31(0, 0);
+          esimd::simd<int32_t, 128> acc40(0, 0), acc41(0, 0);
+          esimd::simd<int32_t, 128> acc50(0, 0), acc51(0, 0);
+          esimd::simd<int32_t, 128> acc60(0, 0), acc61(0, 0);
+          esimd::simd<int32_t, 128> acc70(0, 0), acc71(0, 0);
+          for (int kb = 0; kb < k_blocks; ++kb) {
+            const int k0_words = (kb * kXmxK) / 4;
+            auto b = esimd::load_2d<uint32_t, 16, 8, 1, false, false>(
+                B_vnni + (static_cast<size_t>(n_tile) * k_blocks + kb) * 128,
+                63, 7, 63, 0, 0);
+#define AKOYA_ACC_PM(P, A0, A1)                                                     \
+            do {                                                                    \
+              auto a0_##P = esimd::load_2d<uint32_t, 8, 8, 1, false, false>(        \
+                  A_u32, k - 1, m - 1, k - 1, k0_words,                             \
+                  m0_base + (P) * kProofTile);                                      \
+              auto a1_##P = esimd::load_2d<uint32_t, 8, 8, 1, false, false>(        \
+                  A_u32, k - 1, m - 1, k - 1, k0_words,                             \
+                  m0_base + (P) * kProofTile + kXmxM);                              \
+              A0 = A0 + xmx::dpas<8, 8, int32_t, uint32_t, uint32_t,                \
+                                  xmx::dpas_argument_type::s8,                      \
+                                  xmx::dpas_argument_type::s8, 128, 64>(b, a0_##P); \
+              A1 = A1 + xmx::dpas<8, 8, int32_t, uint32_t, uint32_t,                \
+                                  xmx::dpas_argument_type::s8,                      \
+                                  xmx::dpas_argument_type::s8, 128, 64>(b, a1_##P); \
+            } while (0)
+            AKOYA_ACC_PM(0, acc00, acc01);
+            AKOYA_ACC_PM(1, acc10, acc11);
+            AKOYA_ACC_PM(2, acc20, acc21);
+            AKOYA_ACC_PM(3, acc30, acc31);
+            AKOYA_ACC_PM(4, acc40, acc41);
+            AKOYA_ACC_PM(5, acc50, acc51);
+            AKOYA_ACC_PM(6, acc60, acc61);
+            AKOYA_ACC_PM(7, acc70, acc71);
+#undef AKOYA_ACC_PM
+          }
+
+          auto keep0 = acc00 + acc01;
+          auto keep1 = acc10 + acc11;
+          auto keep2 = acc20 + acc21;
+          auto keep3 = acc30 + acc31;
+          auto keep4 = acc40 + acc41;
+          auto keep5 = acc50 + acc51;
+          auto keep6 = acc60 + acc61;
+          auto keep7 = acc70 + acc71;
+          int out_base = (group * (kCtaM / kProofTile)) & 127;
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 0) & 127),
+                                         keep0.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 1) & 127),
+                                         keep1.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 2) & 127),
+                                         keep2.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 3) & 127),
+                                         keep3.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 4) & 127),
+                                         keep4.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 5) & 127),
+                                         keep5.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 6) & 127),
+                                         keep6.select<1, 1>(0));
+          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 7) & 127),
+                                         keep7.select<1, 1>(0));
+        });
+      });
+
+      if (host_signal_header_pinned) {
+        q.memcpy(host_signal_header_pinned, hdr, kHeaderBytes);
+      }
+      return;
+    }
 
     q.submit([&](sycl::handler& h) {
       sycl::local_accessor<uint32_t, 1> half_transcript(
@@ -442,7 +604,7 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
               mx::joint_matrix_load(sg, jmB, pb, k);
               mx::joint_matrix_mad(sg, jmC, jmA, jmB, jmC);
 
-              if (((k0 + kXmxK) % r) == 0) {
+              if (!skip_mix && ((k0 + kXmxK) % r) == 0) {
                 uint32_t lane_xor = 0;
                 mx::joint_matrix_apply(sg, jmC, [&](auto elem) {
                   lane_xor ^= static_cast<uint32_t>(static_cast<int32_t>(elem));
@@ -464,7 +626,7 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
             }
             item.barrier(sycl::access::fence_space::local_space);
 
-            if (half_m == 0 && sg_lid == 0) {
+            if (!skip_mix && !skip_target && half_m == 0 && sg_lid == 0) {
               uint8_t tb[64];
               for (int i = 0; i < kTranscriptSlots; ++i) {
                 uint32_t v = half_transcript[sgid * kTranscriptSlots + i] ^
@@ -743,6 +905,10 @@ int pearl_capi_noise_B(const PearlCapiNoiseBParams* p, void* stream) {
   if (!p) return -1;
   auto& q = qref(stream);
   noise_b_submit(q, p);
+  if (use_esimd_n16()) {
+    pack_b_vnni_submit(q, static_cast<IntelWorkspace*>(p->workspace),
+                       static_cast<const int8_t*>(p->BpEB), p->n, p->k);
+  }
   return 0;
 }
 
@@ -789,19 +955,24 @@ int pearl_capi_bseed_expand_and_tensor_hash_leaf_cvs(
 
 int pearl_capi_workspace_alloc(int32_t, int32_t n, int32_t k, int32_t, int, int,
                                void** out_workspace, void* stream) {
-  (void)n; (void)k;
   if (!out_workspace) return -1;
   auto& q = qref(stream);
   auto* w = new IntelWorkspace();
   w->d_header = sycl::malloc_device<uint8_t>(kHeaderBytes, q);
+  if (use_esimd_n16() && n > 0 && k > 0 && (n % kProofTile) == 0 &&
+      (k % kXmxK) == 0) {
+    w->d_B_vnni =
+        sycl::malloc_device<uint32_t>(static_cast<size_t>(n) * k / 4, q);
+  }
   *out_workspace = w;
-  return w->d_header ? 0 : -2;
+  return w->d_header && (!use_esimd_n16() || w->d_B_vnni) ? 0 : -2;
 }
 
 int pearl_capi_workspace_free(void* workspace, void* stream) {
   auto* w = static_cast<IntelWorkspace*>(workspace);
   if (!w) return 0;
   auto& q = qref(stream);
+  if (w->d_B_vnni) sycl::free(w->d_B_vnni, q);
   if (w->d_header) sycl::free(w->d_header, q);
   delete w;
   return 0;
@@ -881,6 +1052,10 @@ int pearl_capi_install_B(const PearlCapiInstallBParams* p, void* stream) {
   nb.BpEB = p->BpEB;
   nb.workspace = p->workspace;
   noise_b_submit(q, &nb);
+  if (use_esimd_n16()) {
+    pack_b_vnni_submit(q, static_cast<IntelWorkspace*>(p->workspace),
+                       static_cast<const int8_t*>(p->BpEB), p->n, p->k);
+  }
   return 0;
 }
 
