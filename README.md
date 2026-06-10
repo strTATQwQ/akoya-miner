@@ -11,6 +11,9 @@ Akoya Pool, which mines **Pearl (PRL)**. Use it directly to mine, or as a
 reference for building your own miner that connects to the pool — the wire
 protocol it speaks is defined in [`proto/v2/miner.proto`](proto/v2/miner.proto).
 
+This fork also contains an in-development Intel GPU miner. Intel GPU support is
+still being prepared for review and should be treated as experimental.
+
 The proof of work is a low-rank-noised integer GEMM (matrix-multiply): each
 candidate is a tile of `A · Bᵀ` that is hashed and checked against a difficulty
 target. The heavy compute runs on the GPU (NVIDIA CUDA or AMD ROCm); the host
