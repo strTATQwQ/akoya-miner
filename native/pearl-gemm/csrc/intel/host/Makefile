@@ -1,7 +1,7 @@
 ifeq ($(origin CXX),default)
 CXX := icpx
 endif
-CXXFLAGS ?= -O2 -std=c++20 -fsycl
+CXXFLAGS ?= -O3 -std=c++20 -fsycl
 ONEAPI_DEVICE_SELECTOR ?= level_zero:gpu
 
 .PHONY: all clean
