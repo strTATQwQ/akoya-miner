@@ -48,6 +48,8 @@ struct IntelWorkspace {
   bool installed = false;
   uint8_t* d_header = nullptr;
   uint32_t* d_B_vnni = nullptr;
+  uint32_t* d_esimd_transcript = nullptr;
+  size_t esimd_transcript_words = 0;
   int B_vnni_n = 0;
   int B_vnni_k = 0;
 };
@@ -76,28 +78,23 @@ bool take_profile_slot() {
   return false;
 }
 
-bool skip_target_check() {
-  static bool skip = [] {
-    const char* env = std::getenv("AKOYA_INTEL_SKIP_TARGET_CHECK");
-    return env && *env && std::strcmp(env, "0") != 0;
-  }();
-  return skip;
-}
-
-bool skip_transcript_mix() {
-  static bool skip = [] {
-    const char* env = std::getenv("AKOYA_INTEL_SKIP_TRANSCRIPT_MIX");
-    return env && *env && std::strcmp(env, "0") != 0;
-  }();
-  return skip;
-}
-
 bool use_esimd_n16() {
   static bool enabled = [] {
     const char* env = std::getenv("AKOYA_INTEL_ESIMD_N16");
     return env && *env && std::strcmp(env, "0") != 0;
   }();
   return enabled;
+}
+
+size_t esimd_transcript_words_for(int m, int n, int k, int r) {
+  if (m <= 0 || n <= 0 || k <= 0 || r != 128) return 0;
+  if ((m % kCtaM) != 0 || (n % kCtaN) != 0 || (k % kXmxK) != 0) return 0;
+  const size_t cta_m_count = static_cast<size_t>(m / kCtaM);
+  const size_t cta_n_count = static_cast<size_t>(n / kCtaN);
+  const size_t groups_per_cta = static_cast<size_t>(kCtaN / kProofTile);
+  const size_t proof_rows_per_group = static_cast<size_t>(kCtaM / kProofTile);
+  return cta_m_count * cta_n_count * groups_per_cta *
+         proof_rows_per_group * kTranscriptSlots;
 }
 
 uint64_t splitmix64(uint64_t z) {
@@ -438,6 +435,19 @@ void write_u32(uint8_t* p, int off, uint32_t v) {
   p[off + 3] = (v >> 24) & 0xff;
 }
 
+inline void hash_transcript_words(const uint32_t tr[kTranscriptSlots],
+                                  const uint32_t* key,
+                                  uint32_t out[8]) {
+  uint32_t cv[8];
+  uint32_t block[16];
+  b3::init_cv(cv, key);
+  for (int i = 0; i < 16; ++i) block[i] = tr[i];
+  b3::compress(cv, block, 0, 64,
+               (key ? b3::KEYED_HASH : 0) |
+                   b3::CHUNK_START | b3::CHUNK_END | b3::ROOT);
+  for (int i = 0; i < 8; ++i) out[i] = cv[i];
+}
+
 void transcript_submit(sycl::queue& q, IntelWorkspace* w,
                        void* host_signal_header_pinned) {
   const auto p = w->params;
@@ -448,8 +458,6 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
   auto* pow_target = static_cast<const uint32_t*>(p.pow_target);
   auto* sync = static_cast<int*>(p.host_signal_sync);
   auto* hdr = w->d_header;
-  const bool skip_target = skip_target_check();
-  const bool skip_mix = skip_transcript_mix();
 
   q.memset(hdr, 0, kHeaderBytes);
 
@@ -461,14 +469,19 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
     const int groups_per_cta = kCtaN / kProofTile;
     const int num_groups = num_ctas * groups_per_cta;
 
-    if (use_esimd_n16() && skip_mix && w->d_B_vnni) {
+    const int proof_rows_per_group = kCtaM / kProofTile;
+    const size_t transcript_words =
+        static_cast<size_t>(num_groups) * proof_rows_per_group * kTranscriptSlots;
+
+    if (use_esimd_n16() && w->d_B_vnni && w->d_esimd_transcript &&
+        w->esimd_transcript_words >= transcript_words) {
       if (w->B_vnni_n != n || w->B_vnni_k != k) {
         pack_b_vnni_submit(q, w, B, n, k);
       }
       const int k_blocks = k / kXmxK;
       auto* A_u32 = reinterpret_cast<const uint32_t*>(A);
       auto* B_vnni = w->d_B_vnni;
-      auto* hdr_i32 = reinterpret_cast<int32_t*>(hdr);
+      auto* transcripts = w->d_esimd_transcript;
 
       q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::range<1>(static_cast<size_t>(num_groups)),
@@ -489,6 +502,16 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
           esimd::simd<int32_t, 128> acc50(0, 0), acc51(0, 0);
           esimd::simd<int32_t, 128> acc60(0, 0), acc61(0, 0);
           esimd::simd<int32_t, 128> acc70(0, 0), acc71(0, 0);
+          uint32_t tr0[kTranscriptSlots], tr1[kTranscriptSlots];
+          uint32_t tr2[kTranscriptSlots], tr3[kTranscriptSlots];
+          uint32_t tr4[kTranscriptSlots], tr5[kTranscriptSlots];
+          uint32_t tr6[kTranscriptSlots], tr7[kTranscriptSlots];
+#pragma unroll
+          for (int i = 0; i < kTranscriptSlots; ++i) {
+            tr0[i] = tr1[i] = tr2[i] = tr3[i] = 0;
+            tr4[i] = tr5[i] = tr6[i] = tr7[i] = 0;
+          }
+
           for (int kb = 0; kb < k_blocks; ++kb) {
             const int k0_words = (kb * kXmxK) / 4;
             auto b = esimd::load_2d<uint32_t, 16, 8, 1, false, false>(
@@ -518,34 +541,125 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
             AKOYA_ACC_PM(6, acc60, acc61);
             AKOYA_ACC_PM(7, acc70, acc71);
 #undef AKOYA_ACC_PM
+
+            if ((((kb + 1) * kXmxK) % r) == 0) {
+              const int snapshot = (((kb + 1) * kXmxK) / r) - 1;
+              const int slot = snapshot & (kTranscriptSlots - 1);
+#define AKOYA_XOR_PAIR_TO(DST, A0, A1)                                          \
+              do {                                                              \
+                auto xor128_##DST = (A0).template bit_cast_view<uint32_t>() ^   \
+                                    (A1).template bit_cast_view<uint32_t>();    \
+                auto xor64_##DST = xor128_##DST.template select<64, 1>(0) ^     \
+                                   xor128_##DST.template select<64, 1>(64);     \
+                auto xor32_##DST = xor64_##DST.template select<32, 1>(0) ^      \
+                                   xor64_##DST.template select<32, 1>(32);      \
+                auto xor16_##DST = xor32_##DST.template select<16, 1>(0) ^      \
+                                   xor32_##DST.template select<16, 1>(16);      \
+                auto xor8_##DST = xor16_##DST.template select<8, 1>(0) ^        \
+                                  xor16_##DST.template select<8, 1>(8);         \
+                auto xor4_##DST = xor8_##DST.template select<4, 1>(0) ^         \
+                                  xor8_##DST.template select<4, 1>(4);          \
+                auto xor2_##DST = xor4_##DST.template select<2, 1>(0) ^         \
+                                  xor4_##DST.template select<2, 1>(2);          \
+                auto xor1_##DST = xor2_##DST.template select<1, 1>(0) ^         \
+                                  xor2_##DST.template select<1, 1>(1);          \
+                (DST) = xor1_##DST[0];                                          \
+              } while (0)
+#define AKOYA_MIX_TR(TR, A0, A1)                                                \
+              do {                                                              \
+                uint32_t x;                                                     \
+                AKOYA_XOR_PAIR_TO(x, A0, A1);                                   \
+                (TR)[slot] = rotl32((TR)[slot], 13) ^ x;                       \
+              } while (0)
+              AKOYA_MIX_TR(tr0, acc00, acc01);
+              AKOYA_MIX_TR(tr1, acc10, acc11);
+              AKOYA_MIX_TR(tr2, acc20, acc21);
+              AKOYA_MIX_TR(tr3, acc30, acc31);
+              AKOYA_MIX_TR(tr4, acc40, acc41);
+              AKOYA_MIX_TR(tr5, acc50, acc51);
+              AKOYA_MIX_TR(tr6, acc60, acc61);
+              AKOYA_MIX_TR(tr7, acc70, acc71);
+#undef AKOYA_MIX_TR
+#undef AKOYA_XOR_PAIR_TO
+            }
           }
 
-          auto keep0 = acc00 + acc01;
-          auto keep1 = acc10 + acc11;
-          auto keep2 = acc20 + acc21;
-          auto keep3 = acc30 + acc31;
-          auto keep4 = acc40 + acc41;
-          auto keep5 = acc50 + acc51;
-          auto keep6 = acc60 + acc61;
-          auto keep7 = acc70 + acc71;
-          int out_base = (group * (kCtaM / kProofTile)) & 127;
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 0) & 127),
-                                         keep0.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 1) & 127),
-                                         keep1.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 2) & 127),
-                                         keep2.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 3) & 127),
-                                         keep3.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 4) & 127),
-                                         keep4.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 5) & 127),
-                                         keep5.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 6) & 127),
-                                         keep6.select<1, 1>(0));
-          esimd::block_store<int32_t, 1>(hdr_i32 + ((out_base + 7) & 127),
-                                         keep7.select<1, 1>(0));
+#define AKOYA_STORE_TR(P, TR)                                                   \
+          do {                                                                  \
+            esimd::simd<uint32_t, kTranscriptSlots> tv;                         \
+            for (int ti = 0; ti < kTranscriptSlots; ++ti) tv[ti] = (TR)[ti];    \
+            esimd::block_store<uint32_t, kTranscriptSlots>(                     \
+                transcripts + (static_cast<size_t>(group) * proof_rows_per_group + (P)) * \
+                                  kTranscriptSlots,                             \
+                tv);                                                            \
+          } while (0)
+          AKOYA_STORE_TR(0, tr0);
+          AKOYA_STORE_TR(1, tr1);
+          AKOYA_STORE_TR(2, tr2);
+          AKOYA_STORE_TR(3, tr3);
+          AKOYA_STORE_TR(4, tr4);
+          AKOYA_STORE_TR(5, tr5);
+          AKOYA_STORE_TR(6, tr6);
+          AKOYA_STORE_TR(7, tr7);
+#undef AKOYA_STORE_TR
         });
+      });
+
+      q.parallel_for(sycl::range<1>(
+                         static_cast<size_t>(num_groups) * proof_rows_per_group),
+                     [=](sycl::id<1> id) {
+        const int proof = static_cast<int>(id[0]);
+        const int group = proof / proof_rows_per_group;
+        const int proof_m = proof - group * proof_rows_per_group;
+        const int cta = group / groups_per_cta;
+        const int n_sub = group - cta * groups_per_cta;
+        const int cta_m = cta / cta_n_count;
+        const int cta_n = cta - cta_m * cta_n_count;
+
+        const uint32_t* tr = transcripts + static_cast<size_t>(proof) * kTranscriptSlots;
+        uint32_t tr_words[kTranscriptSlots];
+        for (int i = 0; i < kTranscriptSlots; ++i) {
+          tr_words[i] = tr[i];
+        }
+
+        uint32_t hw[8];
+        hash_transcript_words(tr_words, pow_key, hw);
+
+        bool found = true;
+        for (int i = 7; i >= 0; --i) {
+          if (hw[i] > pow_target[i]) {
+            found = false;
+            break;
+          }
+          if (hw[i] < pow_target[i]) break;
+        }
+
+        if (found) {
+          sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                           sycl::memory_scope::device,
+                           sycl::access::address_space::global_space>
+              ref(sync[0]);
+          int expected = 0;
+          if (ref.compare_exchange_strong(expected, 1)) {
+            for (int i = 0; i < kHeaderBytes; ++i) hdr[i] = 0;
+            write_u32(hdr, 0, 1);
+            write_u32(hdr, 40, static_cast<uint32_t>(cta_m * 8 + proof_m));
+            write_u32(hdr, 44, static_cast<uint32_t>(cta_n * 16 + n_sub));
+            hdr[64] = 16;
+            hdr[65] = 0;
+            for (int i = 0; i < 16; ++i) {
+              hdr[66 + i] = static_cast<uint8_t>(i);
+              hdr[322 + i] = static_cast<uint8_t>(i);
+            }
+            write_u32(hdr, 580, static_cast<uint32_t>(m));
+            write_u32(hdr, 584, static_cast<uint32_t>(n));
+            write_u32(hdr, 588, static_cast<uint32_t>(k));
+            write_u32(hdr, 592, 16);
+            write_u32(hdr, 596, 16);
+            write_u32(hdr, 600, static_cast<uint32_t>(r));
+            for (int i = 0; i < 8; ++i) write_u32(hdr, 604 + i * 4, pow_target[i]);
+          }
+        }
       });
 
       if (host_signal_header_pinned) {
@@ -604,7 +718,7 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
               mx::joint_matrix_load(sg, jmB, pb, k);
               mx::joint_matrix_mad(sg, jmC, jmA, jmB, jmC);
 
-              if (!skip_mix && ((k0 + kXmxK) % r) == 0) {
+              if (((k0 + kXmxK) % r) == 0) {
                 uint32_t lane_xor = 0;
                 mx::joint_matrix_apply(sg, jmC, [&](auto elem) {
                   lane_xor ^= static_cast<uint32_t>(static_cast<int32_t>(elem));
@@ -626,21 +740,16 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
             }
             item.barrier(sycl::access::fence_space::local_space);
 
-            if (!skip_mix && !skip_target && half_m == 0 && sg_lid == 0) {
-              uint8_t tb[64];
+            if (half_m == 0 && sg_lid == 0) {
+              uint32_t tr_words[kTranscriptSlots];
               for (int i = 0; i < kTranscriptSlots; ++i) {
                 uint32_t v = half_transcript[sgid * kTranscriptSlots + i] ^
                              half_transcript[(sgid + 1) * kTranscriptSlots + i];
-                tb[i * 4] = v & 0xff;
-                tb[i * 4 + 1] = (v >> 8) & 0xff;
-                tb[i * 4 + 2] = (v >> 16) & 0xff;
-                tb[i * 4 + 3] = (v >> 24) & 0xff;
+                tr_words[i] = v;
               }
 
-              uint8_t hh[32];
-              b3::hash_small(tb, 64, pow_key, hh);
               uint32_t hw[8];
-              for (int i = 0; i < 8; ++i) hw[i] = b3::load_le32(hh + i * 4);
+              hash_transcript_words(tr_words, pow_key, hw);
 
               bool found = true;
               for (int i = 7; i >= 0; --i) {
@@ -719,17 +828,8 @@ void transcript_submit(sycl::queue& q, IntelWorkspace* w,
       tr[slot] = rotl32(tr[slot], 13) ^ x;
     }
 
-    uint8_t tb[64];
-    for (int i = 0; i < 16; ++i) {
-      tb[i * 4] = tr[i] & 0xff;
-      tb[i * 4 + 1] = (tr[i] >> 8) & 0xff;
-      tb[i * 4 + 2] = (tr[i] >> 16) & 0xff;
-      tb[i * 4 + 3] = (tr[i] >> 24) & 0xff;
-    }
-    uint8_t hh[32];
-    b3::hash_small(tb, 64, pow_key, hh);
     uint32_t hw[8];
-    for (int i = 0; i < 8; ++i) hw[i] = b3::load_le32(hh + i * 4);
+    hash_transcript_words(tr, pow_key, hw);
     bool found = true;
     for (int i = 7; i >= 0; --i) {
       if (hw[i] > pow_target[i]) {
@@ -953,25 +1053,34 @@ int pearl_capi_bseed_expand_and_tensor_hash_leaf_cvs(
   return 0;
 }
 
-int pearl_capi_workspace_alloc(int32_t, int32_t n, int32_t k, int32_t, int, int,
+int pearl_capi_workspace_alloc(int32_t m, int32_t n, int32_t k, int32_t r, int, int,
                                void** out_workspace, void* stream) {
   if (!out_workspace) return -1;
   auto& q = qref(stream);
   auto* w = new IntelWorkspace();
   w->d_header = sycl::malloc_device<uint8_t>(kHeaderBytes, q);
-  if (use_esimd_n16() && n > 0 && k > 0 && (n % kProofTile) == 0 &&
-      (k % kXmxK) == 0) {
+  const size_t transcript_words = esimd_transcript_words_for(m, n, k, r);
+  const bool needs_esimd_buffers = use_esimd_n16() && transcript_words > 0;
+  if (needs_esimd_buffers) {
     w->d_B_vnni =
         sycl::malloc_device<uint32_t>(static_cast<size_t>(n) * k / 4, q);
+    w->d_esimd_transcript = sycl::malloc_device<uint32_t>(transcript_words, q);
+    w->esimd_transcript_words = transcript_words;
   }
   *out_workspace = w;
-  return w->d_header && (!use_esimd_n16() || w->d_B_vnni) ? 0 : -2;
+  return w->d_header &&
+                 (!needs_esimd_buffers ||
+                  (w->d_B_vnni && w->d_esimd_transcript &&
+                   w->esimd_transcript_words == transcript_words))
+             ? 0
+             : -2;
 }
 
 int pearl_capi_workspace_free(void* workspace, void* stream) {
   auto* w = static_cast<IntelWorkspace*>(workspace);
   if (!w) return 0;
   auto& q = qref(stream);
+  if (w->d_esimd_transcript) sycl::free(w->d_esimd_transcript, q);
   if (w->d_B_vnni) sycl::free(w->d_B_vnni, q);
   if (w->d_header) sycl::free(w->d_header, q);
   delete w;
