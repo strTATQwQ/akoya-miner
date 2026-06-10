@@ -8,11 +8,12 @@
 #   ./build.sh                          # NVIDIA CUDA, arch=h100, Release
 #   PEARL_GEMM_ARCH=ada ./build.sh      # NVIDIA, RTX 40-series (Ada)
 #   BACKEND=rocm ./build.sh             # AMD ROCm / HIP (CDNA3 / MI300)
+#   BACKEND=intel ./build.sh            # Intel Arc / oneAPI SYCL (B580)
 #
 # Runs on Linux (x64 and ARM64), including WSL2. Windows: build inside WSL2.
 #
 # Environment (all optional — sensible defaults):
-#   BACKEND           cuda | rocm                  (default: cuda)
+#   BACKEND           cuda | rocm | intel          (default: cuda)
 #   PEARL_GEMM_ARCH   h100|ampere|ada|blackwell|b200|volta|turing|portable
 #                                                  (default: auto-detected from the GPU, else h100)
 #   RID               .NET runtime identifier      (default: from uname -m → linux-x64 / linux-arm64)
@@ -20,8 +21,8 @@
 #   OUT               ready-to-run output folder    (default: ./out)
 #
 # Prerequisites are verified at startup (see preflight): .NET 10 SDK, Rust,
-# git, make, clang+zlib1g-dev, python3, and the CUDA toolkit (nvcc) or ROCm
-# (hipcc) with a matching GPU + driver.
+# git, make, clang+zlib1g-dev, python3, and the CUDA toolkit (nvcc), ROCm
+# (hipcc), or Intel oneAPI DPC++ (icpx) with a matching GPU + driver.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,6 +144,8 @@ preflight() {
   command -v clang  >/dev/null 2>&1 || miss+=( "clang + zlib1g-dev (.NET AOT) →  apt install clang zlib1g-dev" )
   if [ "$BACKEND" = "rocm" ]; then
     command -v hipcc >/dev/null 2>&1 || miss+=( "hipcc (ROCm / HIP SDK)      →  https://rocm.docs.amd.com" )
+  elif [ "$BACKEND" = "intel" ]; then
+    command -v icpx >/dev/null 2>&1 || miss+=( "icpx (Intel oneAPI DPC++)    →  source /opt/intel/oneapi/setvars.sh" )
   else
     command -v python3 >/dev/null 2>&1 || miss+=( "python3 (CUDA kernel codegen) →  apt install python3" )
     if [ -z "$(pick_nvcc)" ]; then
@@ -171,6 +174,12 @@ if [ "$BACKEND" = "rocm" ]; then
     make -C "$ROCM_DIR"
   STAGE+=( "$ROCM_DIR/libpearl_gemm_capi.so"
            "$ROCM_DIR/libcuda.so.1" )   # CUDA→HIP shim
+elif [ "$BACKEND" = "intel" ]; then
+  INTEL_DIR="$ROOT/native/pearl-gemm/csrc/intel/host"
+  run_step "Building libpearl_gemm_capi.so + libcuda.so.1 (Intel oneAPI / SYCL)" "" \
+    make -C "$INTEL_DIR" all
+  STAGE+=( "$INTEL_DIR/libpearl_gemm_capi.so"
+           "$INTEL_DIR/libcuda.so.1" )   # CUDA→SYCL shim
 else
   # Resolve the GPU architecture: explicit $PEARL_GEMM_ARCH wins; otherwise
   # auto-detect the installed card; otherwise fall back to h100.

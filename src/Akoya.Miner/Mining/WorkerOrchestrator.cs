@@ -854,6 +854,12 @@ internal sealed class WorkerOrchestrator : IAsyncDisposable
         // Cache (compute-bound, not bandwidth-bound), M=8192 is on the efficiency plateau. Hash tile is
         // the contiguous 16x16 the transcript kernel computes. Confirm 65536 vs 131072 via SweepBench.
         ("MI300X",                  new GpuShape("cdna3-mi300x",            8192,  65536, 2048, HashTile.Contiguous16x16)),
+        // ── Intel Battlemage / Arc B580 ─────────────────────────────────
+        // First Intel backend target. Keep the requested Blackwell-style
+        // production shape, but bind the proof tile to the contiguous 16x16
+        // emitted by the initial SYCL CAPI path.
+        ("Arc(TM) B580",            new GpuShape("intel-arc-b580",           4096, 131072, 4096, HashTile.Contiguous16x16)),
+        ("Arc B580",                new GpuShape("intel-arc-b580",           4096, 131072, 4096, HashTile.Contiguous16x16)),
         // ── Blackwell datacenter (sm_100/sm_103) ───────────────────────
         ("B200",                    new GpuShape("blackwell-b200",          8192,  32768, 4096)),
         // ── Volta / Turing legacy exact path ───────────────────────────

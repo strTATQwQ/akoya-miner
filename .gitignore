@@ -15,6 +15,7 @@ target/
 **/build/
 *.o
 *.so
+*.so.*
 
 # Windows native build outputs (build.ps1 / CMake)
 **/build-win/
